@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `actual impl-check` says it's waiting for a diff when stdin is a pipe that has sent nothing for 3 seconds. Before, it waited with no message, which looked like a hang. When stdin turns out to be empty and the working tree has uncommitted changes, it now warns that they weren't checked; the result is still "nothing to check", with exit code 0. See [impl-check](https://docs.actual.ai/cli/impl-check)
 - `actual impl-check --base main` checks the changes since your branch parted from `main`. Before, it compared with `main`'s tip, so commits `main` had gained since read as your branch undoing them. A `REV` that isn't a commit, or shares no history with your branch, is an error. Before, a `REV` with no shared history gave a wrong diff. Thanks @pdej7. See [impl-check](https://docs.actual.ai/cli/impl-check)
 
 ## [0.26.0] - 2026-12-21

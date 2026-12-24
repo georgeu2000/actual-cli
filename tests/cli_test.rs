@@ -1876,7 +1876,64 @@ fn test_impl_check_direct_mode_empty_piped_stdin_is_nothing_to_check() {
         .write_stdin("   \n")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Nothing to check"));
+        .stdout(predicate::str::contains("Nothing to check"))
+        .stderr(predicate::str::contains(
+            "the working tree's uncommitted changes weren't checked",
+        ));
+
+    // With nothing uncommitted, there is nothing the empty pipe hid.
+    run_git(fixture.repo.path(), &["add", "."]);
+    run_git(fixture.repo.path(), &["commit", "-q", "-m", "change"]);
+    fixture
+        .cmd()
+        .write_stdin("")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Nothing to check"))
+        .stderr(predicate::str::contains("uncommitted changes").not());
+}
+
+/// A pipe that stays open and sends nothing gets a note on stderr, and the
+/// diff is still read when it comes. The diff is written only once the note
+/// has arrived, so without the note this would never finish.
+#[cfg(unix)]
+#[test]
+fn test_impl_check_direct_mode_says_it_is_waiting_on_an_open_pipe() {
+    use std::io::{BufRead, Write};
+
+    let fixture = GovernedImplCheck::new("http://127.0.0.1:1");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_actual"))
+        .env_remove("ACTUAL_TOKEN")
+        .args([
+            "impl-check",
+            "--repo",
+            fixture.repo.path().to_str().unwrap(),
+            "--no-rank",
+            "--runner",
+            "claude-cli",
+        ])
+        .env("ACTUAL_CONFIG_DIR", fixture.config_dir.path())
+        .env_remove("ACTUAL_CONFIG")
+        .env("ACTUAL_NO_TELEMETRY", "1")
+        .env("CLAUDE_BINARY", &fixture.fake_claude)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("impl-check should spawn");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut note = String::new();
+    stderr.read_line(&mut note).unwrap();
+    assert!(note.contains("Waiting for a diff on stdin"), "{note}");
+
+    stdin.write_all(GovernedImplCheck::DIFF.as_bytes()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Conforming"), "{stdout}");
 }
 
 /// A repository with no commit inside the working tree is left out and

@@ -440,6 +440,10 @@ struct ImplJson<'a> {
 /// so an interactive run does not block waiting for a keyboard that will
 /// never supply a diff.
 ///
+/// A pipe is read to its end however long that takes, with a note on stderr
+/// when nothing has arrived after [`STDIN_WAIT`]. An empty one stays "nothing
+/// to check", with a warning when the working tree has uncommitted changes.
+///
 /// An empty result is "nothing to check," not an error — see the module doc
 /// for why, unlike `plan_check::resolve_direct_plan`'s treatment of an empty
 /// plan.
@@ -450,11 +454,74 @@ fn resolve_direct_diff(args: &ImplCheckArgs, root: &Path) -> Result<Diff, Actual
     } else if let Some(base) = &args.base {
         working_tree_diff_from(root, &branch_start(root, base)?)?
     } else if stdin_is_explicit_diff_source() {
-        read_diff(std::io::stdin(), "stdin")?
+        let stdin = FirstRead::watch(std::io::stdin(), STDIN_WAIT, || {
+            eprintln!(
+                "Waiting for a diff on stdin. To check the working tree instead, run this with \
+                 `< /dev/null`."
+            );
+        });
+        let diff = read_diff(stdin, "stdin")?;
+        if diff.text.trim().is_empty()
+            && diff.left_out().is_empty()
+            && working_tree_has_changes(root)
+        {
+            eprintln!(
+                "warning: stdin was empty, so the working tree's uncommitted changes weren't \
+                 checked. To check them, run this with `< /dev/null`."
+            );
+        }
+        diff
     } else {
         working_tree_diff(root)?
     };
     Ok(diff.fit_parts(args.parts_allowed()))
+}
+
+/// How long a read of stdin goes without input before the user is told what
+/// it is waiting for.
+const STDIN_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A reader that calls back once if its first read is still blocked after a
+/// wait. A pipe whose writer sends nothing and never closes would otherwise
+/// hold the check with no sign of why. The read itself is never cut short: a
+/// slow `git diff` is still read to its end.
+struct FirstRead<R> {
+    inner: R,
+    /// Dropped when the first read returns, which ends the watching thread.
+    waiting: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl<R: Read> FirstRead<R> {
+    fn watch(inner: R, wait: std::time::Duration, on_wait: impl FnOnce() + Send + 'static) -> Self {
+        let (waiting, first_read) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if first_read.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                on_wait();
+            }
+        });
+        Self {
+            inner,
+            waiting: Some(waiting),
+        }
+    }
+}
+
+impl<R: Read> Read for FirstRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf);
+        self.waiting = None;
+        read
+    }
+}
+
+/// Whether the working tree has uncommitted changes, untracked files
+/// included. False when git can't say, such as outside a repository: this
+/// only decides whether to warn.
+fn working_tree_has_changes(root: &Path) -> bool {
+    git_command(root, None)
+        .args(["--no-optional-locks", "status", "--porcelain"])
+        .output()
+        .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
 }
 
 /// True when stdin is a pipe or redirected file the caller supplied as the
@@ -3628,6 +3695,63 @@ mod tests {
             is_explicit_diff_source(false, false),
             "a pipe or redirected file is an explicit diff source"
         );
+    }
+
+    /// Blocks its first read until the sender side sends or hangs up.
+    struct BlockedReader(std::sync::mpsc::Receiver<Vec<u8>>);
+
+    impl Read for BlockedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Ok(bytes) = self.0.recv() else {
+                return Ok(0);
+            };
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn test_first_read_calls_back_while_blocked_and_still_reads_everything() {
+        let (input, blocked) = std::sync::mpsc::channel();
+        // The callback supplies the input, so the read can only finish if the
+        // callback runs while it is blocked.
+        let mut reader = FirstRead::watch(
+            BlockedReader(blocked),
+            std::time::Duration::from_millis(10),
+            move || input.send(b"late diff".to_vec()).unwrap(),
+        );
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "late diff");
+    }
+
+    #[test]
+    fn test_first_read_does_not_call_back_once_input_arrived() {
+        let (called, calls) = std::sync::mpsc::channel();
+        let mut reader = FirstRead::watch(
+            &b"diff"[..],
+            std::time::Duration::from_secs(60),
+            move || called.send(()).unwrap(),
+        );
+        let mut text = String::new();
+        reader.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "diff");
+        // The watching thread drops the callback unrun, long before the wait.
+        assert_eq!(
+            calls.recv_timeout(std::time::Duration::from_secs(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn test_working_tree_has_changes_sees_edits_and_untracked_files_only() {
+        let repo = git_repo_with_baseline();
+        assert!(!working_tree_has_changes(repo.path()));
+        std::fs::write(repo.path().join("untracked.rs"), "fn new() {}\n").unwrap();
+        assert!(working_tree_has_changes(repo.path()));
+
+        let not_a_repo = tempdir().unwrap();
+        assert!(!working_tree_has_changes(not_a_repo.path()));
     }
 
     #[cfg(unix)]
